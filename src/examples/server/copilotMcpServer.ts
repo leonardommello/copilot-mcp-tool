@@ -16,7 +16,7 @@ import { McpServer, ResourceTemplate } from '../../server/mcp.js';
 import { StdioServerTransport } from '../../server/stdio.js';
 import { CallToolResult } from '../../types.js';
 import { mkdir } from 'fs/promises';
-import { existsSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
 
@@ -74,6 +74,15 @@ async function executeCopilotCommand(
         additionalArgs?: string[];
     } = {}
 ): Promise<string> {
+    // Read MCP config before the Promise — await is not valid inside a Promise callback.
+    // Path defaults to ~/.copilot/mcp-config.json, override with COPILOT_MCP_CONFIG_PATH.
+    let mcpConfig: string | undefined;
+    const mcpConfigPath = process.env.COPILOT_MCP_CONFIG_PATH?.trim()
+        || join(homedir(), '.copilot', 'mcp-config.json');
+    try {
+        mcpConfig = readFileSync(mcpConfigPath, 'utf-8').trim();
+    } catch (e) { /* no mcp config found, skip */ }
+
     return new Promise((resolve, reject) => {
         const fullPrompt = options.context ? `${prompt}\n\nContext:\n${options.context}` : prompt;
 
@@ -89,6 +98,13 @@ async function executeCopilotCommand(
             args.push('--allow-all-tools');
         }
 
+        // Inject user MCP config so subprocess has access to all registered MCP tools.
+        // Must use --additional-mcp-config with shell: false (shell: true causes the JSON
+        // to be interpreted by /bin/sh, breaking the argument).
+        if (mcpConfig) {
+            args.push('--additional-mcp-config', mcpConfig);
+        }
+
         // Add session resume
         if (options.sessionId) {
             args.push('--resume', options.sessionId);
@@ -100,7 +116,7 @@ async function executeCopilotCommand(
         }
 
         const child = spawn('copilot', args, {
-            shell: true,
+            shell: false, // shell: true would cause JSON in --additional-mcp-config to be interpreted by /bin/sh
             stdio: ['pipe', 'pipe', 'pipe']
         });
 
