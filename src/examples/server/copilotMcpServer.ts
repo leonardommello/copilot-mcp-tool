@@ -15,10 +15,217 @@ import { z } from 'zod';
 import { McpServer, ResourceTemplate } from '../../server/mcp.js';
 import { StdioServerTransport } from '../../server/stdio.js';
 import { CallToolResult } from '../../types.js';
-import { mkdir } from 'fs/promises';
-import { existsSync } from 'fs';
+import { appendFile, mkdir } from 'fs/promises';
+import { existsSync, readFileSync, writeFileSync, mkdtempSync, rmSync, chmodSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
+
+const COPILOT_COMMAND = 'copilot';
+const DEFAULT_TIMEOUT_MS = 60000;
+const HELP_TIMEOUT_MS = 5000;
+const DEFAULT_MAX_PROMPT_BYTES = 24000;
+
+// Track temp dirs created for MCP config injection so we can clean up on exit
+const mcpTmpDirs = new Set<string>();
+const cleanupMcpTmpDirs = (): void => {
+    for (const dir of mcpTmpDirs) {
+        try { rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+    }
+    mcpTmpDirs.clear();
+};
+process.on('exit', cleanupMcpTmpDirs);
+process.on('SIGINT', () => { cleanupMcpTmpDirs(); process.exit(130); });
+process.on('SIGTERM', () => { cleanupMcpTmpDirs(); process.exit(143); });
+
+// Cache MCP config at startup to avoid repeated synchronous disk I/O per call
+let cachedMcpConfigDir: string | undefined;
+// Servers to disable via --disable-mcp-server (those filtered out from the default config)
+let cachedDisabledServers: string[] = [];
+
+const initMcpConfigDir = (): void => {
+    const mcpConfigPath = process.env.COPILOT_MCP_CONFIG_PATH?.trim()
+        || join(homedir(), '.copilot', 'mcp-config.json');
+    try {
+        const raw = JSON.parse(readFileSync(mcpConfigPath, 'utf-8')) as {
+            mcpServers: Record<string, unknown>;
+        };
+
+        // Filter servers: COPILOT_MCP_INCLUDE_SERVERS (whitelist) takes priority,
+        // then COPILOT_MCP_EXCLUDE_SERVERS (blacklist), then inject all if neither set.
+        const includeEnv = process.env.COPILOT_MCP_INCLUDE_SERVERS?.trim();
+        const excludeEnv = process.env.COPILOT_MCP_EXCLUDE_SERVERS?.trim();
+        const allServers = raw.mcpServers ?? {};
+        let servers = allServers;
+
+        if (includeEnv) {
+            const include = new Set(includeEnv.split(',').map(s => s.trim()));
+            servers = Object.fromEntries(
+                Object.entries(allServers).filter(([k]) => include.has(k))
+            );
+        } else if (excludeEnv) {
+            const exclude = new Set(excludeEnv.split(',').map(s => s.trim()));
+            servers = Object.fromEntries(
+                Object.entries(allServers).filter(([k]) => !exclude.has(k))
+            );
+        }
+
+        // Build the list of servers to explicitly disable via --disable-mcp-server.
+        // The copilot CLI loads BOTH ~/.copilot/mcp-config.json and --config-dir/mcp-config.json,
+        // so filtered-out servers must also be disabled via this flag.
+        const allowedKeys = new Set(Object.keys(servers));
+        cachedDisabledServers = Object.keys(allServers).filter(k => !allowedKeys.has(k));
+
+        const filtered = JSON.stringify({ mcpServers: servers });
+        const tmpDir = mkdtempSync(join(homedir(), '.copilot', 'mcp-tmp-'));
+        chmodSync(tmpDir, 0o700);
+        writeFileSync(join(tmpDir, 'mcp-config.json'), filtered, { mode: 0o600 });
+        mcpTmpDirs.add(tmpDir);
+        cachedMcpConfigDir = tmpDir;
+        logMessage('debug', 'MCP config loaded', {
+            path: mcpConfigPath,
+            tmpDir,
+            servers: Object.keys(servers),
+            disabled: cachedDisabledServers
+        });
+    } catch (e) {
+        logMessage('debug', 'No MCP config found or failed to load', {
+            path: mcpConfigPath,
+            error: (e as Error).message
+        });
+    }
+};
+const FALLBACK_MODELS = [
+    'claude-sonnet-4.5',
+    'claude-haiku-4.5',
+    'claude-opus-4.5',
+    'claude-sonnet-4',
+    'gpt-5.2-codex',
+    'gpt-5.1-codex-max',
+    'gpt-5.1-codex',
+    'gpt-5.2',
+    'gpt-5.1',
+    'gpt-5',
+    'gpt-5.1-codex-mini',
+    'gpt-5-mini',
+    'gpt-4.1',
+    'gemini-3-pro-preview'
+];
+const MODEL_TOKEN_REGEX = /\b(?:claude|gpt|gemini|o)[a-z0-9.-]*\b/gi;
+const COPILOT_NOT_INSTALLED_MESSAGE = 'GitHub Copilot CLI is not installed.\n\nInstall: npm install -g @github/copilot';
+
+function parseBoolean(value: string | undefined): boolean | undefined {
+    if (!value) {
+        return undefined;
+    }
+
+    const normalized = value.trim().toLowerCase();
+    if (['true', '1', 'yes', 'y', 'on'].includes(normalized)) {
+        return true;
+    }
+    if (['false', '0', 'no', 'n', 'off'].includes(normalized)) {
+        return false;
+    }
+    return undefined;
+}
+
+type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+const LOG_LEVELS: Record<LogLevel, number> = {
+    debug: 10,
+    info: 20,
+    warn: 30,
+    error: 40
+};
+
+function normalizeLogLevel(value: string | undefined, debugEnabled: boolean): LogLevel {
+    const normalized = value?.trim().toLowerCase();
+    if (normalized === 'debug' || normalized === 'info' || normalized === 'warn' || normalized === 'error') {
+        return normalized;
+    }
+
+    return debugEnabled ? 'debug' : 'info';
+}
+
+const DEBUG_ENABLED = parseBoolean(process.env.COPILOT_DEBUG) ?? false;
+const LOG_LEVEL = normalizeLogLevel(process.env.COPILOT_LOG_LEVEL, DEBUG_ENABLED);
+const LOG_FILE_PATH = process.env.COPILOT_LOG_FILE?.trim();
+
+function shouldLog(level: LogLevel): boolean {
+    return LOG_LEVELS[level] >= LOG_LEVELS[LOG_LEVEL];
+}
+
+function formatLogEntry(level: LogLevel, message: string, data?: Record<string, unknown>) {
+    return {
+        timestamp: new Date().toISOString(),
+        level,
+        message,
+        ...(data ? { data } : {})
+    };
+}
+
+function logMessage(level: LogLevel, message: string, data?: Record<string, unknown>) {
+    if (!shouldLog(level)) {
+        return;
+    }
+
+    const entry = formatLogEntry(level, message, data);
+
+    if (LOG_FILE_PATH) {
+        appendFile(LOG_FILE_PATH, `${JSON.stringify(entry)}\n`, 'utf8').catch(error => {
+            if (DEBUG_ENABLED) {
+                console.error(
+                    `Warning: Failed to write log file ${LOG_FILE_PATH}: ${error instanceof Error ? error.message : String(error)}`
+                );
+            }
+        });
+    }
+
+    if (DEBUG_ENABLED || level === 'warn' || level === 'error') {
+        const payload = data ? ` ${JSON.stringify(data)}` : '';
+        console.error(`[copilot-mcp] ${level}: ${message}${payload}`);
+    }
+}
+
+function getDefaultModel(): string | undefined {
+    const model = process.env.COPILOT_MODEL?.trim();
+    return model ? model : undefined;
+}
+
+function getAllowAllToolsDefault(): boolean {
+    return parseBoolean(process.env.COPILOT_ALLOW_ALL_TOOLS) ?? false;
+}
+
+function getTimeoutMs(): number {
+    const timeoutValue = process.env.COPILOT_TIMEOUT;
+    if (!timeoutValue) {
+        return DEFAULT_TIMEOUT_MS;
+    }
+
+    const parsed = Number.parseInt(timeoutValue, 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+        return parsed;
+    }
+
+    return DEFAULT_TIMEOUT_MS;
+}
+
+function getMaxPromptBytes(): number {
+    const maxValue = process.env.COPILOT_MAX_PROMPT_BYTES;
+    if (!maxValue) {
+        return DEFAULT_MAX_PROMPT_BYTES;
+    }
+
+    const parsed = Number.parseInt(maxValue, 10);
+    if (!Number.isFinite(parsed)) {
+        return DEFAULT_MAX_PROMPT_BYTES;
+    }
+
+    if (parsed <= 0) {
+        return Number.POSITIVE_INFINITY;
+    }
+
+    return parsed;
+}
 
 // Session management
 interface CopilotSession {
@@ -40,7 +247,14 @@ const sessionsDir = join(copilotDir, 'mcp-sessions');
 async function initDirectories() {
     for (const dir of [copilotDir, logsDir, sessionsDir]) {
         if (!existsSync(dir)) {
-            await mkdir(dir, { recursive: true });
+            try {
+                await mkdir(dir, { recursive: true });
+            } catch (error) {
+                logMessage('warn', 'Failed to create directory', {
+                    directory: dir,
+                    error: error instanceof Error ? error.message : String(error)
+                });
+            }
         }
     }
 }
@@ -48,8 +262,7 @@ async function initDirectories() {
 // Check if Copilot CLI is installed
 async function checkCopilotInstalled(): Promise<boolean> {
     return new Promise(resolve => {
-        const child = spawn('copilot', ['--version'], {
-            shell: true,
+        const child = spawn(COPILOT_COMMAND, ['--version'], {
             stdio: 'pipe'
         });
 
@@ -63,6 +276,154 @@ async function checkCopilotInstalled(): Promise<boolean> {
     });
 }
 
+async function getCopilotHelpOutput(): Promise<string> {
+    return new Promise((resolve, reject) => {
+        const child = spawn(COPILOT_COMMAND, ['--help'], {
+            stdio: ['ignore', 'pipe', 'pipe']
+        });
+
+        let stdout = '';
+        let stderr = '';
+        let settled = false;
+        let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
+        const finish = (fn: () => void) => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            fn();
+        };
+
+        const clearTimeoutId = () => {
+            if (timeoutId) {
+                clearTimeout(timeoutId);
+            }
+        };
+
+        child.stdout.on('data', data => {
+            stdout += data.toString();
+        });
+
+        child.stderr.on('data', data => {
+            stderr += data.toString();
+        });
+
+        child.on('error', error => {
+            clearTimeoutId();
+            finish(() => reject(new Error(`Failed to execute copilot --help: ${error.message}`)));
+        });
+
+        child.on('exit', () => {
+            clearTimeoutId();
+            const output = stdout.trim() || stderr.trim();
+            if (!output) {
+                finish(() => reject(new Error('No output from copilot --help')));
+                return;
+            }
+            finish(() => resolve(output));
+        });
+
+        timeoutId = setTimeout(() => {
+            child.kill();
+            finish(() => reject(new Error('Copilot CLI help command timed out')));
+        }, HELP_TIMEOUT_MS);
+    });
+}
+
+function parseModelsFromHelpOutput(helpText: string): string[] {
+    const matches = helpText.match(MODEL_TOKEN_REGEX) ?? [];
+    const seen = new Set<string>();
+    const models: string[] = [];
+
+    for (const match of matches) {
+        const token = match.toLowerCase();
+        if (!/\d/.test(token)) {
+            continue;
+        }
+        if (seen.has(token)) {
+            continue;
+        }
+        seen.add(token);
+        models.push(token);
+    }
+
+    return models;
+}
+
+async function listCopilotModels(): Promise<{ models: string[]; source: 'help' | 'fallback' }> {
+    try {
+        const helpOutput = await getCopilotHelpOutput();
+        const parsed = parseModelsFromHelpOutput(helpOutput);
+        if (parsed.length > 0) {
+            return { models: parsed, source: 'help' };
+        }
+    } catch (error) {
+        logMessage('warn', 'Failed to parse copilot --help', {
+            error: error instanceof Error ? error.message : String(error)
+        });
+    }
+
+    return { models: FALLBACK_MODELS, source: 'fallback' };
+}
+
+type CopilotCommandMeta = {
+    model?: string;
+    durationMs: number;
+    exitCode?: number;
+    signal?: string;
+    stderrSnippet?: string;
+    timedOut?: boolean;
+};
+
+type CopilotCommandResult = {
+    text: string;
+    meta: CopilotCommandMeta;
+};
+
+function getErrorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+}
+
+function formatToolErrorMessage(message: string): string {
+    return message.startsWith('Error:') ? message : `Error: ${message}`;
+}
+
+function truncateText(value: string, maxLength: number): string {
+    const trimmed = value.trim();
+    if (trimmed.length <= maxLength) {
+        return trimmed;
+    }
+
+    return trimmed.slice(-maxLength);
+}
+
+function buildToolSuccess(result: CopilotCommandResult): CallToolResult {
+    return {
+        content: [{ type: 'text', text: result.text }],
+        structuredContent: {
+            text: result.text,
+            ...result.meta
+        }
+    };
+}
+
+function buildToolError(message: string, meta?: Partial<CopilotCommandMeta>): CallToolResult {
+    const formatted = formatToolErrorMessage(message);
+    return {
+        content: [{ type: 'text', text: formatted }],
+        structuredContent: {
+            error: message,
+            ...(meta ?? {})
+        },
+        isError: true
+    };
+}
+
+function buildCopilotNotInstalledError(): CallToolResult {
+    return buildToolError(COPILOT_NOT_INSTALLED_MESSAGE);
+}
+
 // Execute Copilot CLI command with options
 async function executeCopilotCommand(
     prompt: string,
@@ -73,19 +434,39 @@ async function executeCopilotCommand(
         sessionId?: string;
         additionalArgs?: string[];
     } = {}
-): Promise<string> {
+): Promise<CopilotCommandResult> {
     return new Promise((resolve, reject) => {
         const fullPrompt = options.context ? `${prompt}\n\nContext:\n${options.context}` : prompt;
+        const selectedModel = options.model ?? getDefaultModel();
+        const allowAllTools = options.allowAllTools ?? getAllowAllToolsDefault();
+        const timeoutMs = getTimeoutMs();
+        const maxPromptBytes = getMaxPromptBytes();
+        const startTime = Date.now();
 
-        const args: string[] = [];
+        const promptBytes = Buffer.byteLength(fullPrompt, 'utf8');
+        if (Number.isFinite(maxPromptBytes) && promptBytes > maxPromptBytes) {
+            logMessage('warn', 'Prompt exceeds configured max length', {
+                promptBytes,
+                maxPromptBytes
+            });
+            reject(
+                new Error(
+                    `Prompt is ${promptBytes} bytes; exceeds COPILOT_MAX_PROMPT_BYTES (${maxPromptBytes}). ` +
+                        'Reduce input size or increase the limit.'
+                )
+            );
+            return;
+        }
+
+        const args: string[] = ['--silent'];
 
         // Add model selection
-        if (options.model) {
-            args.push('--model', options.model);
+        if (selectedModel) {
+            args.push('--model', selectedModel);
         }
 
         // Add tool permissions
-        if (options.allowAllTools) {
+        if (allowAllTools) {
             args.push('--allow-all-tools');
         }
 
@@ -99,14 +480,66 @@ async function executeCopilotCommand(
             args.push(...options.additionalArgs);
         }
 
-        const child = spawn('copilot', args, {
-            shell: true,
+        // Inject user MCP config via a secure temp dir (chmod 700/600).
+        // Using --config-dir avoids exposing secrets in argv (visible via ps/Task Manager).
+        // The temp dir is created once at startup and cleaned up on process exit.
+        if (cachedMcpConfigDir) {
+            args.push('--config-dir', cachedMcpConfigDir);
+        }
+
+        // Explicitly disable servers that were filtered out from the default config.
+        // The copilot CLI loads BOTH ~/.copilot/mcp-config.json and --config-dir/mcp-config.json,
+        // so filtered-out servers must also be disabled to prevent invalid schemas reaching the API.
+        for (const name of cachedDisabledServers) {
+            args.push('--disable-mcp-server', name);
+        }
+
+        const child = spawn(COPILOT_COMMAND, args, {
             stdio: ['pipe', 'pipe', 'pipe']
         });
 
+        // Write prompt to stdin (avoids exposing prompt in process args)
         let stdout = '';
         let stderr = '';
         let hasReceivedOutput = false;
+        let settled = false;
+        let timeoutId: ReturnType<typeof setTimeout> | undefined;
+        let exitCode: number | undefined;
+        let signal: string | undefined;
+        let timedOut = false;
+
+        const finish = (fn: () => void) => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            fn();
+        };
+
+        const clearTimeoutId = () => {
+            if (timeoutId) {
+                clearTimeout(timeoutId);
+            }
+        };
+
+        // Handle stdin errors (e.g., EPIPE if process exits before reading)
+        child.stdin.on('error', (error) => {
+            logMessage('debug', 'Stdin write error (process may have exited early)', {
+                error: error.message
+            });
+            // Don't reject here - let the 'exit' handler deal with the actual error
+        });
+
+        // Write prompt to stdin (avoids exposing prompt in process args)
+        child.stdin.write(fullPrompt);
+        child.stdin.end();
+
+        logMessage('debug', 'Copilot command started', {
+            model: selectedModel,
+            allowAllTools,
+            promptLength: fullPrompt.length,
+            hasContext: Boolean(options.context)
+        });
 
         child.stdout.on('data', data => {
             const output = data.toString();
@@ -119,65 +552,79 @@ async function executeCopilotCommand(
         });
 
         child.on('error', error => {
-            reject(new Error(`Failed to execute copilot: ${error.message}`));
+            clearTimeoutId();
+            finish(() => reject(new Error(`Failed to execute copilot: ${error.message}`)));
         });
 
-        // Wait for copilot to start, then send the prompt
-        setTimeout(() => {
-            try {
-                if (child.stdin.writable) {
-                    child.stdin.write(fullPrompt + '\n');
-
-                    // Send exit command after waiting for response
-                    setTimeout(() => {
-                        if (child.stdin.writable) {
-                            child.stdin.write('/exit\n');
-                            child.stdin.end();
-                        }
-                    }, 5000);
-                }
-            } catch (error) {
-                reject(error);
-            }
-        }, 1000);
-
-        child.on('exit', () => {
+        child.on('exit', (code, exitSignal) => {
+            clearTimeoutId();
+            exitCode = code ?? undefined;
+            signal = exitSignal ?? undefined;
             if (!hasReceivedOutput && stderr) {
                 if (stderr.includes('login') || stderr.includes('authenticate')) {
-                    reject(new Error('GitHub Copilot CLI requires authentication. Please run: copilot /login'));
+                    finish(() => reject(new Error('GitHub Copilot CLI requires authentication. Please run: copilot /login')));
                     return;
                 }
             }
 
-            const result = stdout.trim() || stderr.trim() || 'No response from Copilot CLI';
+            const resultText = stdout.trim() || stderr.trim() || 'No response from Copilot CLI';
+            const durationMs = Date.now() - startTime;
+            const stderrSnippet = stderr.trim() ? truncateText(stderr, 400) : undefined;
+            const meta: CopilotCommandMeta = {
+                model: selectedModel,
+                durationMs,
+                exitCode,
+                signal,
+                stderrSnippet,
+                timedOut
+            };
 
             // Save to session history
             if (currentSessionId && sessions.has(currentSessionId)) {
                 const session = sessions.get(currentSessionId)!;
                 session.history.push({
                     prompt: fullPrompt,
-                    response: result,
+                    response: resultText,
                     timestamp: new Date()
                 });
                 session.lastActivity = new Date();
             }
 
-            resolve(result);
+            logMessage('info', 'Copilot command finished', {
+                model: selectedModel,
+                durationMs,
+                exitCode,
+                signal,
+                timedOut
+            });
+
+            finish(() => resolve({ text: resultText, meta }));
         });
 
         // Timeout after 60 seconds
-        setTimeout(() => {
-            if (child.stdin.writable) {
-                child.stdin.write('/exit\n');
-            }
+        timeoutId = setTimeout(() => {
+            timedOut = true;
             child.kill();
 
             if (hasReceivedOutput) {
-                resolve(stdout.trim() || 'Copilot CLI timed out, but partial response received');
+                const durationMs = Date.now() - startTime;
+                const resultText = stdout.trim() || 'Copilot CLI timed out, but partial response received';
+                const stderrSnippet = stderr.trim() ? truncateText(stderr, 400) : undefined;
+                finish(() => resolve({
+                    text: resultText,
+                    meta: {
+                        model: selectedModel,
+                        durationMs,
+                        exitCode,
+                        signal,
+                        stderrSnippet,
+                        timedOut
+                    }
+                }));
             } else {
-                reject(new Error('Copilot CLI command timed out with no response'));
+                finish(() => reject(new Error('Copilot CLI command timed out with no response')));
             }
-        }, 60000);
+        }, timeoutMs);
     });
 }
 
@@ -214,7 +661,7 @@ server.registerTool(
         inputSchema: {
             prompt: z.string().describe('The question or task to ask GitHub Copilot CLI'),
             context: z.string().optional().describe('Optional additional context (file paths, code snippets, etc.)'),
-            model: z.enum(['claude-sonnet-4.5', 'claude-sonnet-4', 'claude-haiku-4.5', 'gpt-5']).optional().describe('AI model to use'),
+            model: z.string().optional().describe('AI model to use'),
             allowAllTools: z.boolean().optional().describe('Allow all tools to run automatically without confirmation')
         }
     },
@@ -222,19 +669,14 @@ server.registerTool(
         try {
             const isInstalled = await checkCopilotInstalled();
             if (!isInstalled) {
-                return {
-                    content: [{ type: 'text', text: 'Error: GitHub Copilot CLI is not installed.\n\nInstall: npm install -g @github/copilot' }],
-                    isError: true
-                };
+                return buildCopilotNotInstalledError();
             }
 
             const result = await executeCopilotCommand(prompt, { context, model, allowAllTools });
-            return { content: [{ type: 'text', text: result }] };
+            return buildToolSuccess(result);
         } catch (error) {
-            return {
-                content: [{ type: 'text', text: `Error: ${error instanceof Error ? error.message : String(error)}` }],
-                isError: true
-            };
+            logMessage('error', 'Ask Copilot failed', { error: getErrorMessage(error) });
+            return buildToolError(getErrorMessage(error));
         }
     }
 );
@@ -247,26 +689,21 @@ server.registerTool(
         description: 'Get detailed explanations of code or technical concepts',
         inputSchema: {
             code: z.string().describe('The code or concept to explain'),
-            model: z.enum(['claude-sonnet-4.5', 'claude-sonnet-4', 'claude-haiku-4.5', 'gpt-5']).optional().describe('AI model to use')
+            model: z.string().optional().describe('AI model to use')
         }
     },
     async ({ code, model }): Promise<CallToolResult> => {
         try {
             const isInstalled = await checkCopilotInstalled();
             if (!isInstalled) {
-                return {
-                    content: [{ type: 'text', text: 'Error: GitHub Copilot CLI is not installed.' }],
-                    isError: true
-                };
+                return buildCopilotNotInstalledError();
             }
 
             const result = await executeCopilotCommand(`Please explain this code:\n\n${code}`, { model });
-            return { content: [{ type: 'text', text: result }] };
+            return buildToolSuccess(result);
         } catch (error) {
-            return {
-                content: [{ type: 'text', text: `Error: ${error instanceof Error ? error.message : String(error)}` }],
-                isError: true
-            };
+            logMessage('error', 'Copilot explain failed', { error: getErrorMessage(error) });
+            return buildToolError(getErrorMessage(error));
         }
     }
 );
@@ -279,31 +716,59 @@ server.registerTool(
         description: 'Get CLI command suggestions for specific tasks',
         inputSchema: {
             task: z.string().describe('The task you want to accomplish'),
-            model: z.enum(['claude-sonnet-4.5', 'claude-sonnet-4', 'claude-haiku-4.5', 'gpt-5']).optional().describe('AI model to use')
+            model: z.string().optional().describe('AI model to use')
         }
     },
     async ({ task, model }): Promise<CallToolResult> => {
         try {
             const isInstalled = await checkCopilotInstalled();
             if (!isInstalled) {
-                return {
-                    content: [{ type: 'text', text: 'Error: GitHub Copilot CLI is not installed.' }],
-                    isError: true
-                };
+                return buildCopilotNotInstalledError();
             }
 
             const result = await executeCopilotCommand(`Suggest a command for: ${task}`, { model });
-            return { content: [{ type: 'text', text: result }] };
+            return buildToolSuccess(result);
         } catch (error) {
-            return {
-                content: [{ type: 'text', text: `Error: ${error instanceof Error ? error.message : String(error)}` }],
-                isError: true
-            };
+            logMessage('error', 'Copilot suggest failed', { error: getErrorMessage(error) });
+            return buildToolError(getErrorMessage(error));
         }
     }
 );
 
-// 4. Debug Code
+// 4. List Models
+server.registerTool(
+    'copilot-list-models',
+    {
+        title: 'List Copilot Models',
+        description: 'List available GitHub Copilot CLI model identifiers',
+        inputSchema: {}
+    },
+    async (): Promise<CallToolResult> => {
+        try {
+            const isInstalled = await checkCopilotInstalled();
+            if (!isInstalled) {
+                return buildCopilotNotInstalledError();
+            }
+
+            const { models, source } = await listCopilotModels();
+            const header = source === 'help'
+                ? 'Available Copilot models (from copilot --help):'
+                : 'Available Copilot models (fallback list):';
+            const body = models.map(model => `- ${model}`).join('\n');
+            const text = `${header}\n${body}`;
+
+            return {
+                content: [{ type: 'text', text }],
+                structuredContent: { models, source }
+            };
+        } catch (error) {
+            logMessage('error', 'Copilot list models failed', { error: getErrorMessage(error) });
+            return buildToolError(getErrorMessage(error));
+        }
+    }
+);
+
+// 5. Debug Code
 server.registerTool(
     'copilot-debug',
     {
@@ -319,25 +784,20 @@ server.registerTool(
         try {
             const isInstalled = await checkCopilotInstalled();
             if (!isInstalled) {
-                return {
-                    content: [{ type: 'text', text: 'Error: GitHub Copilot CLI is not installed.' }],
-                    isError: true
-                };
+                return buildCopilotNotInstalledError();
             }
 
             const prompt = `Debug this code:\n\n${code}\n\nError: ${error}`;
             const result = await executeCopilotCommand(prompt, { context });
-            return { content: [{ type: 'text', text: result }] };
+            return buildToolSuccess(result);
         } catch (error) {
-            return {
-                content: [{ type: 'text', text: `Error: ${error instanceof Error ? error.message : String(error)}` }],
-                isError: true
-            };
+            logMessage('error', 'Copilot debug failed', { error: getErrorMessage(error) });
+            return buildToolError(getErrorMessage(error));
         }
     }
 );
 
-// 5. Refactor Code
+// 6. Refactor Code
 server.registerTool(
     'copilot-refactor',
     {
@@ -352,27 +812,22 @@ server.registerTool(
         try {
             const isInstalled = await checkCopilotInstalled();
             if (!isInstalled) {
-                return {
-                    content: [{ type: 'text', text: 'Error: GitHub Copilot CLI is not installed.' }],
-                    isError: true
-                };
+                return buildCopilotNotInstalledError();
             }
 
             const prompt = goal
                 ? `Refactor this code to ${goal}:\n\n${code}`
                 : `Refactor and improve this code:\n\n${code}`;
             const result = await executeCopilotCommand(prompt);
-            return { content: [{ type: 'text', text: result }] };
+            return buildToolSuccess(result);
         } catch (error) {
-            return {
-                content: [{ type: 'text', text: `Error: ${error instanceof Error ? error.message : String(error)}` }],
-                isError: true
-            };
+            logMessage('error', 'Copilot refactor failed', { error: getErrorMessage(error) });
+            return buildToolError(getErrorMessage(error));
         }
     }
 );
 
-// 6. Generate Tests
+// 7. Generate Tests
 server.registerTool(
     'copilot-test-generate',
     {
@@ -387,27 +842,22 @@ server.registerTool(
         try {
             const isInstalled = await checkCopilotInstalled();
             if (!isInstalled) {
-                return {
-                    content: [{ type: 'text', text: 'Error: GitHub Copilot CLI is not installed.' }],
-                    isError: true
-                };
+                return buildCopilotNotInstalledError();
             }
 
             const prompt = framework
                 ? `Generate ${framework} tests for this code:\n\n${code}`
                 : `Generate unit tests for this code:\n\n${code}`;
             const result = await executeCopilotCommand(prompt);
-            return { content: [{ type: 'text', text: result }] };
+            return buildToolSuccess(result);
         } catch (error) {
-            return {
-                content: [{ type: 'text', text: `Error: ${error instanceof Error ? error.message : String(error)}` }],
-                isError: true
-            };
+            logMessage('error', 'Copilot test generate failed', { error: getErrorMessage(error) });
+            return buildToolError(getErrorMessage(error));
         }
     }
 );
 
-// 7. Review Code
+// 8. Review Code
 server.registerTool(
     'copilot-review',
     {
@@ -422,27 +872,22 @@ server.registerTool(
         try {
             const isInstalled = await checkCopilotInstalled();
             if (!isInstalled) {
-                return {
-                    content: [{ type: 'text', text: 'Error: GitHub Copilot CLI is not installed.' }],
-                    isError: true
-                };
+                return buildCopilotNotInstalledError();
             }
 
             const prompt = focusAreas && focusAreas.length > 0
                 ? `Review this code, focusing on ${focusAreas.join(', ')}:\n\n${code}`
                 : `Review this code:\n\n${code}`;
             const result = await executeCopilotCommand(prompt);
-            return { content: [{ type: 'text', text: result }] };
+            return buildToolSuccess(result);
         } catch (error) {
-            return {
-                content: [{ type: 'text', text: `Error: ${error instanceof Error ? error.message : String(error)}` }],
-                isError: true
-            };
+            logMessage('error', 'Copilot review failed', { error: getErrorMessage(error) });
+            return buildToolError(getErrorMessage(error));
         }
     }
 );
 
-// 8. Session Management
+// 9. Session Management
 server.registerTool(
     'copilot-session-start',
     {
@@ -673,6 +1118,9 @@ async function main() {
     // Initialize directories
     await initDirectories();
 
+    // Load MCP config into a secure temp dir for subprocess injection
+    initMcpConfigDir();
+
     // Create initial session
     createSession();
     console.error(`✅ Initial session created: ${currentSessionId}`);
@@ -682,7 +1130,7 @@ async function main() {
 
     console.error('✅ Server running on stdio');
     console.error('📦 Features enabled:');
-    console.error('   - 8 Tools (ask, explain, suggest, debug, refactor, test, review, session)');
+    console.error('   - 9 Tools (ask, explain, suggest, list-models, debug, refactor, test, review, session)');
     console.error('   - 2 Resources (session history, sessions list)');
     console.error('   - 3 Prompts (code review, debug, refactor templates)');
     console.error('Waiting for requests...\n');

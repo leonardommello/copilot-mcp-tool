@@ -17,7 +17,7 @@ A Model Context Protocol (MCP) server that integrates GitHub Copilot CLI with MC
 - **9 Tools** - Interactive Copilot commands for coding assistance
 - **2 Resources** - Session history and management
 - **3 Prompts** - Workflow templates for common tasks
-- **Full MCP Support** - Compatible with Claude Desktop, Claude Code, Cline, and more
+- **Full MCP Support** - Compatible with Claude Desktop, Claude Code, Codex, Cline, and more
 
 ## Quick Start
 
@@ -54,6 +54,7 @@ copilot /login
 | **ask-copilot** | Ask Copilot for coding help, debugging, architecture | `prompt`, `context`, `model`, `allowAllTools` |
 | **copilot-explain** | Get detailed code explanations | `code`, `model` |
 | **copilot-suggest** | Get CLI command suggestions | `task`, `model` |
+| **copilot-list-models** | List available Copilot CLI models | - |
 | **copilot-debug** | Debug code errors | `code`, `error`, `context` |
 | **copilot-refactor** | Get refactoring suggestions | `code`, `goal` |
 | **copilot-test-generate** | Generate unit tests | `code`, `framework` |
@@ -175,6 +176,36 @@ claude mcp list
 
 ---
 
+### 🤖 Codex CLI
+
+Codex CLI supports MCP via a simple command.
+
+**Quick Setup (npx):**
+```bash
+codex mcp add copilot -- npx -y @leonardommello/copilot-mcp-server
+```
+
+**Use your fork (GitHub npx):**
+```bash
+codex mcp add copilot -- npx -y github:YOUR_USERNAME/copilot-mcp-tool
+```
+Note: `npx -y @YOUR_USERNAME/copilot-mcp-tool` only works if you published to npm. For GitHub forks, use the `github:` form. If needed, append the bin name: `... github:YOUR_USERNAME/copilot-mcp-tool copilot-mcp-server`.
+
+**Local Development:**
+```bash
+# Build first
+npm run build
+
+codex mcp add copilot -- node "/absolute/path/to/copilot-mcp-tool/dist/esm/examples/server/copilotMcpServer.js"
+```
+
+**Verify Connection:**
+```bash
+codex mcp list
+```
+
+---
+
 ### 🎯 Cursor
 
 Cursor supports both one-click and manual installation.
@@ -193,6 +224,7 @@ Edit `~/.cursor/mcp.json` (create if it doesn't exist):
   }
 }
 ```
+For forks, replace the package with `github:YOUR_USERNAME/copilot-mcp-tool` in the args array.
 
 **Method 2: Settings UI**
 1. Open Cursor Settings (Cmd/Ctrl + ,)
@@ -335,6 +367,7 @@ This server is compatible with **any MCP-compliant client**. Generic configurati
 **Additional Compatible Clients:**
 - **Amp** - Configuration in `~/.amp/mcp.json`
 - **Augment Code** - MCP settings in IDE
+- **Codex CLI** - CLI: `codex mcp add copilot`
 - **Roo Code** - Via settings panel
 - **Qwen Coder** - CLI: `qwen mcp add copilot`
 
@@ -346,6 +379,7 @@ This server is compatible with **any MCP-compliant client**. Generic configurati
 |--------|--------|-------------------|-------|
 | [Claude Desktop](https://claude.ai/download) | ✅ **Tested** | JSON config | Most stable, recommended |
 | [Claude Code](https://docs.claude.com/en/docs/claude-code) | ✅ **Tested** | CLI command | Fastest setup |
+| [Codex CLI](https://developers.openai.com/codex/cli) | ✅ **Tested** | CLI command | Works with stdio MCP servers |
 | [Cursor](https://cursor.sh/) | ✅ Compatible | JSON / UI | Multiple setup options |
 | [Cline (VS Code)](https://github.com/cline/cline) | ✅ Compatible | Extension settings | VS Code integration |
 | [Zed](https://zed.dev/) | ✅ Compatible | Native MCP support | Built-in UI |
@@ -569,6 +603,13 @@ const memoize = fn => {
 🤖 Linux: find . -name "*.ts" -mtime -7
 ```
 
+### copilot-list-models
+**Available Copilot model identifiers**
+
+```
+Use copilot-list-models to list available Copilot CLI models
+```
+
 ### copilot-debug
 **Bug identification and fixes**
 
@@ -660,6 +701,11 @@ Use copilot-debug with code="function sum(arr) { return arr.reduce((a) => a+b, 0
 Use copilot-test-generate with code="function isPrime(n) { return n > 1 && ![...Array(n).keys()].slice(2).some(i => n % i === 0); }" and framework="jest"
 ```
 
+**List Models:**
+```
+Use copilot-list-models to list available Copilot CLI models
+```
+
 **Review Code:**
 ```
 Use copilot-review with code="..." and focusAreas=["security", "performance"]
@@ -675,11 +721,8 @@ Use copilot-session-history to view conversation history
 
 ## AI Models
 
-Select from available models:
-- `claude-sonnet-4.5` (default)
-- `claude-sonnet-4`
-- `claude-haiku-4.5`
-- `gpt-5`
+Use `copilot-list-models` to see the latest models available from your Copilot CLI installation.
+If `COPILOT_MODEL` is set, that model is used by default.
 
 Example:
 ```
@@ -687,6 +730,18 @@ Use ask-copilot with model="gpt-5" and prompt="Explain async/await"
 ```
 
 ---
+
+## Configuration
+
+Environment variables for defaults and logging:
+
+- `COPILOT_MODEL`: default model identifier
+- `COPILOT_TIMEOUT`: timeout in milliseconds (default: 60000)
+- `COPILOT_MAX_PROMPT_BYTES`: maximum prompt size passed to `copilot --prompt` (default: 24000, set `0` to disable)
+- `COPILOT_ALLOW_ALL_TOOLS`: default allow-all-tools policy (`true` or `false`)
+- `COPILOT_LOG_FILE`: write JSON line logs to this file path
+- `COPILOT_LOG_LEVEL`: `debug`, `info`, `warn`, or `error` (default: `info`)
+- `COPILOT_DEBUG`: enable stderr debug logs (`true` or `false`)
 
 ## Requirements
 
